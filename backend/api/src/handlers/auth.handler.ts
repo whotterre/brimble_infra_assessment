@@ -1,17 +1,10 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { AuthError, AuthService } from '../services/auth.service.js';
+import type { AuthBody } from '../dto/auth.dto.js';
+import { isEmailValid } from '../utils/auth.js';
 
 const authService = new AuthService();
-
-type AuthBody = {
-  email?: string;
-  password?: string;
-};
-
-const isEmailValid = (email: string): boolean => {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-};
 
 const validateAuthBody = (body: AuthBody) => {
   const email = body.email?.trim();
