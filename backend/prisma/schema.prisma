@@ -7,10 +7,45 @@ datasource db {
   provider = "postgresql"
 }
 
+enum DeploymentStatus {
+  PENDING
+  BUILDING
+  DEPLOYING
+  RUNNING
+  FAILED
+  CANCELLED
+}
+
+
 model User {
   id           String   @id @default(cuid())
   email        String   @unique
   passwordHash String
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  deployments  Deployment[]
+}
+
+
+model Deployment {
+  id            String           @id @default(cuid())
+  creatorId     String
+  creator       User             @relation(fields: [creatorId], references: [id])
+  name          String           // e.g., "gentle-ocean"
+  status        DeploymentStatus @default(PENDING)
+  
+  // Input Data
+  sourceType    String           
+  sourceUrl     String?          // The Git URL (optional)
+  
+  // Infrastructure Artifacts
+  imageTag      String?          // The resulting Railpack image name
+  containerId   String?          // The ID of the running Docker container
+  internalPort  Int?             // The port the app is listening on (e.g., 8080)
+  externalUrl   String?          // The Caddy-fronted URL (e.g., app.localhost)
+  
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  @@index([creatorId])
 }
