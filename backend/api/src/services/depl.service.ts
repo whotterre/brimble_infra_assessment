@@ -3,6 +3,7 @@ import { AppError } from '../errors/app.error.js';
 import type { DeploymentStatus } from '../generated/prisma/enums.js';
 import type {
     CreateDeploymentPersistenceInput,
+    DeploymentLogType,
     DeploymentEntity,
     DeploymentRepositoryPort,
 } from '../repositories/depl.repository.js';
@@ -12,8 +13,51 @@ import { execa } from "execa";
 import path from 'node:path';
 import { deploymentLogRelay } from '../utils/logRelayer.js';
 
+const RAILPACK_TIMEOUT_MS = 10 * 60 * 1000;
+
 export class DeploymentService {
     constructor(private readonly deploymentRepository: DeploymentRepositoryPort) { }
+   
+    private async persistAndPublish(
+        deploymentId: string,
+        type: DeploymentLogType,
+        message: string,
+    ) {
+        const normalizedMessage = String(message ?? '').trim();
+        if (!normalizedMessage) {
+            return;
+        }
+
+        // 1. File Persistence Logic
+        // We store logs in a dedicated 'logs' directory
+        const logDir = path.join(process.cwd(), 'logs');
+        const logFilePath = path.join(logDir, `${deploymentId}.log`);
+
+        try {
+            // Ensure the logs directory exists
+            if (!fs.existsSync(logDir)) {
+                fs.mkdirSync(logDir, { recursive: true });
+            }
+
+            // Append the log line with a timestamp for better debugging
+            const timestamp = new Date().toISOString();
+            const logLine = `[${timestamp}] [${type.toUpperCase()}] ${normalizedMessage}\n`;
+            
+            // Using appendFileSync for simplicity in an assessment, 
+            // or use promises: await fs.promises.appendFile(...)
+            fs.appendFileSync(logFilePath, logLine);
+        } catch (error) {
+            console.error(`Failed to write log to file for ${deploymentId}:`, error);
+        }
+
+        // Keep this so the user sees the logs appearing in the browser in real-time
+        deploymentLogRelay.publishLog(deploymentId, normalizedMessage);
+    }
+
+
+    private async debug(deploymentId: string, message: string) {
+        await this.persistAndPublish(deploymentId, 'log', `[debug] ${message}`);
+    }
 
     private normalizeInput(input: CreateDeploymentCommand): CreateDeploymentPersistenceInput {
         const name = input.name?.trim();
@@ -65,8 +109,22 @@ export class DeploymentService {
 
             throw error;
         }
-        deploymentLogRelay.publishLog(deployment.id, 'Deployment created. Pipeline queued.');
-        void this.runPipeline(deployment);
+        await this.persistAndPublish(deployment.id, 'log', 'Deployment created. Pipeline queued.');
+        void this.runPipeline(deployment).catch(async (error) => {
+            await this.persistAndPublish(
+                deployment.id,
+                'log',
+                `Unhandled pipeline rejection: ${error instanceof Error ? error.stack ?? error.message : String(error)}`,
+            );
+            try {
+                await this.deploymentRepository.updateDeploymentRuntime(deployment.id, {
+                    status: 'FAILED' as DeploymentStatus,
+                });
+            } catch (updateError) {
+                console.error('Failed to update deployment status after unhandled rejection', updateError);
+            }
+            await this.persistAndPublish(deployment.id, 'status', 'FAILED');
+        });
 
         return deployment;
     }
@@ -76,41 +134,50 @@ export class DeploymentService {
         fs.mkdirSync(workDir, { recursive: true });
 
         try {
-            deploymentLogRelay.publishLog(deployment.id, 'Pipeline started. Preparing build environment.');
-            deploymentLogRelay.publishStatus(deployment.id, 'BUILDING');
+            await this.debug(deployment.id, `pipeline start; workDir=${workDir}; sourceType=${deployment.sourceType}`);
+            await this.persistAndPublish(deployment.id, 'log', 'Pipeline started. Preparing build environment.');
+            await this.persistAndPublish(deployment.id, 'status', 'BUILDING');
             await this.deploymentRepository.updateDeploymentRuntime(deployment.id, {
                 status: 'BUILDING' as DeploymentStatus,
             });
 
-            deploymentLogRelay.publishLog(deployment.id, 'Preparing source workspace...');
+            await this.persistAndPublish(deployment.id, 'log', 'Preparing source workspace...');
             await this.prepareSourceWorkspace(deployment, workDir);
 
-            deploymentLogRelay.publishLog(deployment.id, 'Running Railpack build with auto-detect...');
+            await this.persistAndPublish(deployment.id, 'log', 'Running Railpack build with auto-detect...');
+            await this.debug(deployment.id, 'about to start railpack build');
             const imageTag = await this.runRailpackBuild(deployment.id, workDir);
-            deploymentLogRelay.publishStatus(deployment.id, 'DEPLOYING');
+            await this.debug(deployment.id, `railpack build finished; imageTag=${imageTag}`);
+            await this.persistAndPublish(deployment.id, 'status', 'DEPLOYING');
             await this.deploymentRepository.updateDeploymentRuntime(deployment.id, {
                 imageTag,
                 status: 'DEPLOYING' as DeploymentStatus,
             });
 
-            deploymentLogRelay.publishLog(deployment.id, `Starting Docker runtime for image: ${imageTag}`);
+            await this.persistAndPublish(deployment.id, 'log', `Starting Docker runtime for image: ${imageTag}`);
+            await this.debug(deployment.id, 'about to start docker runtime');
             const runtime = await this.startDockerRuntime(deployment.id, imageTag);
+            await this.debug(deployment.id, `docker runtime started; containerId=${runtime.containerId}`);
             await this.deploymentRepository.updateDeploymentRuntime(deployment.id, {
                 containerId: runtime.containerId,
                 internalPort: runtime.internalPort,
                 externalUrl: runtime.externalUrl,
                 status: 'RUNNING' as DeploymentStatus,
             });
-            deploymentLogRelay.publishLog(deployment.id, 'Runtime started successfully.');
-            deploymentLogRelay.publishStatus(deployment.id, 'RUNNING');
+            await this.persistAndPublish(deployment.id, 'log', 'Runtime started successfully.');
+            await this.persistAndPublish(deployment.id, 'status', 'RUNNING');
 
         } catch (err) {
-            deploymentLogRelay.publishLog(deployment.id, err instanceof Error ? err.message : err);
-            await this.deploymentRepository.updateDeploymentRuntime(deployment.id, {
-                status: 'FAILED' as DeploymentStatus,
-            });
-            console.error(err)
-            deploymentLogRelay.publishStatus(deployment.id, 'FAILED');
+            await this.persistAndPublish(deployment.id, 'log', err instanceof Error ? err.message : String(err));
+            await this.debug(deployment.id, `pipeline failed; error=${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+            try {
+                await this.deploymentRepository.updateDeploymentRuntime(deployment.id, {
+                    status: 'FAILED' as DeploymentStatus,
+                });
+            } catch (updateError) {
+                console.error('Failed to update deployment status to FAILED', updateError);
+            }
+            await this.persistAndPublish(deployment.id, 'status', 'FAILED');
         }
     }
 
@@ -122,9 +189,19 @@ export class DeploymentService {
 
             const cloneChildProcess = execa('git', ['clone', '--depth', '1', deployment.sourceUrl, '.'], { cwd: workDir });
 
-            cloneChildProcess.stdout?.on('data', (data: string | Buffer) => deploymentLogRelay.publishLog(deployment.id, data));
-            cloneChildProcess.stderr?.on('data', (data: string | Buffer) => deploymentLogRelay.publishLog(deployment.id, data));
+            await this.debug(deployment.id, 'git clone started');
+            cloneChildProcess.once('exit', (exitCode, signal) => {
+                void this.debug(deployment.id, `git clone exit; code=${exitCode ?? 'null'} signal=${signal ?? 'null'}`);
+            });
+
+            cloneChildProcess.stdout?.on('data', (data: string | Buffer) => {
+                void this.persistAndPublish(deployment.id, 'log', String(data));
+            });
+            cloneChildProcess.stderr?.on('data', (data: string | Buffer) => {
+                void this.persistAndPublish(deployment.id, 'log', String(data));
+            });
             await cloneChildProcess;
+            await this.debug(deployment.id, 'git clone completed');
             return;
         }
 
@@ -134,9 +211,20 @@ export class DeploymentService {
             }
 
             const unZipChildProcess = execa('unzip', [deployment.sourceUrl, '-d', '.'], { cwd: workDir });
-            unZipChildProcess.stdout?.on('data', (data: string | Buffer) => deploymentLogRelay.publishLog(deployment.id, data));
-            unZipChildProcess.stderr?.on('data', (data: string | Buffer) => deploymentLogRelay.publishLog(deployment.id, data));
+
+            await this.debug(deployment.id, 'unzip started');
+            unZipChildProcess.once('exit', (exitCode, signal) => {
+                void this.debug(deployment.id, `unzip exit; code=${exitCode ?? 'null'} signal=${signal ?? 'null'}`);
+            });
+
+            unZipChildProcess.stdout?.on('data', (data: string | Buffer) => {
+                void this.persistAndPublish(deployment.id, 'log', String(data));
+            });
+            unZipChildProcess.stderr?.on('data', (data: string | Buffer) => {
+                void this.persistAndPublish(deployment.id, 'log', String(data));
+            });
             await unZipChildProcess;
+            await this.debug(deployment.id, 'unzip completed');
             return;
         }
 
@@ -149,24 +237,34 @@ export class DeploymentService {
             env: {
                 ...process.env,
                 BUILDKIT_HOST: 'tcp://buildkit:1234'
-            }
+            },
+            timeout: RAILPACK_TIMEOUT_MS,
         });
         let imageTag: string | null = null;
 
+        await this.debug(deploymentId, `railpack started; timeoutMs=${RAILPACK_TIMEOUT_MS}`);
+        railPackChildProcess.once('exit', (exitCode, signal) => {
+            void this.debug(deploymentId, `railpack exit; code=${exitCode ?? 'null'} signal=${signal ?? 'null'}`);
+        });
+
         railPackChildProcess.stdout?.on('data', (data: string | Buffer) => {
             const output = String(data);
-            deploymentLogRelay.publishLog(deploymentId, output);
+            void this.persistAndPublish(deploymentId, 'log', output);
 
-            const match = output.match(/Image:\s*([\w\-\.\/:@]+)/i);
+            const match = output.match(/Image:\s*([\w\-\.\/:@]+)|naming to\s+([\w\-\.\/:@]+)/i);
             if (match) {
-                imageTag = match[1]!;
+                imageTag = match[1] ?? match[2] ?? null;
             }
         });
 
-        railPackChildProcess.stderr?.on('data', (data: string | Buffer) => deploymentLogRelay.publishLog(deploymentId, data));
+        railPackChildProcess.stderr?.on('data', (data: string | Buffer) => {
+            void this.persistAndPublish(deploymentId, 'log', String(data));
+        });
         await railPackChildProcess;
+        await this.debug(deploymentId, 'railpack completed, parsing image tag');
 
         if (!imageTag) {
+            await this.debug(deploymentId, 'railpack completed without image tag');
             throw new AppError('Railpack did not emit an image tag.', 500);
         }
 
@@ -177,19 +275,33 @@ export class DeploymentService {
         const containerName = `deployment-${deploymentId}`;
         const dockerRun = execa('docker', ['run', '-d', '-P', '--name', containerName, imageTag]);
 
-        dockerRun.stdout?.on('data', (data: string | Buffer) => deploymentLogRelay.publishLog(deploymentId, data));
-        dockerRun.stderr?.on('data', (data: string | Buffer) => deploymentLogRelay.publishLog(deploymentId, data));
+        await this.debug(deploymentId, `docker run started; containerName=${containerName}`);
+        dockerRun.once('exit', (exitCode, signal) => {
+            void this.debug(deploymentId, `docker run exit; code=${exitCode ?? 'null'} signal=${signal ?? 'null'}`);
+        });
+
+        dockerRun.stdout?.on('data', (data: string | Buffer) => {
+            void this.persistAndPublish(deploymentId, 'log', String(data));
+        });
+        dockerRun.stderr?.on('data', (data: string | Buffer) => {
+            void this.persistAndPublish(deploymentId, 'log', String(data));
+        });
 
         const dockerRunResult = await dockerRun;
         const containerId = dockerRunResult.stdout.trim();
+
+        await this.debug(deploymentId, `docker run completed; containerId=${containerId || 'empty'}`);
 
         if (!containerId) {
             throw new AppError('Docker did not return a container id.', 500);
         }
 
+        await this.debug(deploymentId, `docker port lookup started; containerId=${containerId}`);
         const portMappingResult = await execa('docker', ['port', containerId]);
         const portLine = portMappingResult.stdout.split(/\r?\n/).find(Boolean) ?? '';
         const portMatch = portLine.match(/^(\d+)\/tcp\s*->\s*.*:(\d+)$/);
+
+        await this.debug(deploymentId, `docker port lookup completed; output=${portLine || 'empty'}`);
 
         if (!portMatch) {
             return {

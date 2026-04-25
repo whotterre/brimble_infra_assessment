@@ -10,8 +10,19 @@ export type CreateDeploymentPersistenceInput = {
 
 export type DeploymentEntity = Awaited<ReturnType<typeof prisma.deployment.create>>;
 
+export type DeploymentLogEntity = Awaited<ReturnType<typeof prisma.deploymentLog.create>>;
+
+export type DeploymentLogType = 'log' | 'status';
+
 export interface DeploymentRepositoryPort {
     createDeployment(input: CreateDeploymentPersistenceInput): Promise<DeploymentEntity>;
+    findDeploymentForCreator(deploymentId: string, creatorId: string): Promise<DeploymentEntity | null>;
+    createDeploymentLog(input: {
+        deploymentId: string;
+        type: DeploymentLogType;
+        message: string;
+    }): Promise<DeploymentLogEntity>;
+    getDeploymentLogs(deploymentId: string, limit?: number): Promise<DeploymentLogEntity[]>;
     updateDeployment(status: DeploymentStatus, deploymentId: string): Promise<DeploymentEntity>;
     updateDeploymentImageTag(deploymentId: string, imageTag: string): Promise<DeploymentEntity>;
     updateDeploymentRuntime(
@@ -35,6 +46,44 @@ export class DeploymentRepository implements DeploymentRepositoryPort {
                 sourceUrl: input.sourceUrl ?? null,
                 creatorId: input.creatorId,
             },
+        });
+    }
+
+    async findDeploymentForCreator(
+        deploymentId: string,
+        creatorId: string,
+    ): Promise<DeploymentEntity | null> {
+        return prisma.deployment.findFirst({
+            where: {
+                id: deploymentId,
+                creatorId,
+            },
+        });
+    }
+
+    async createDeploymentLog(input: {
+        deploymentId: string;
+        type: DeploymentLogType;
+        message: string;
+    }): Promise<DeploymentLogEntity> {
+        return prisma.deploymentLog.create({
+            data: {
+                deploymentId: input.deploymentId,
+                type: input.type,
+                message: input.message,
+            },
+        });
+    }
+
+    async getDeploymentLogs(deploymentId: string, limit = 200): Promise<DeploymentLogEntity[]> {
+        return prisma.deploymentLog.findMany({
+            where: {
+                deploymentId,
+            },
+            orderBy: {
+                createdAt: 'asc',
+            },
+            take: limit,
         });
     }
 
