@@ -3,14 +3,7 @@ import type { DeploymentLogEvent } from "../dto/depl.dto.js";
 type DeploymentLogListener = (event: DeploymentLogEvent) => void;
 
 class DeploymentLogRelay {
-  private static readonly MAX_BUFFERED_EVENTS_PER_DEPLOYMENT = 200;
-
   private listeners = new Map<string, Set<DeploymentLogListener>>();
-  private bufferedEvents = new Map<string, DeploymentLogEvent[]>();
-
-  getRecentEvents(deploymentId: string): DeploymentLogEvent[] {
-    return [...(this.bufferedEvents.get(deploymentId) ?? [])];
-  }
 
   subscribe(deploymentId: string, listener: DeploymentLogListener) {
     const existing = this.listeners.get(deploymentId) ?? new Set<DeploymentLogListener>();
@@ -54,18 +47,6 @@ class DeploymentLogRelay {
   }
 
   private publish(event: DeploymentLogEvent) {
-    const existingBuffer = this.bufferedEvents.get(event.deploymentId) ?? [];
-    existingBuffer.push(event);
-
-    if (existingBuffer.length > DeploymentLogRelay.MAX_BUFFERED_EVENTS_PER_DEPLOYMENT) {
-      existingBuffer.splice(
-        0,
-        existingBuffer.length - DeploymentLogRelay.MAX_BUFFERED_EVENTS_PER_DEPLOYMENT,
-      );
-    }
-
-    this.bufferedEvents.set(event.deploymentId, existingBuffer);
-
     const listeners = this.listeners.get(event.deploymentId);
     if (!listeners?.size) {
       return;

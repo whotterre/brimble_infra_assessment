@@ -1,0 +1,73 @@
+services:
+  buildkit:
+   image: moby/buildkit:latest
+   privileged: true
+   command: --addr tcp://0.0.0.0:1234
+   
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: brimble
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d brimble"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend: #orchestrator
+    image: node:22
+    working_dir: /workspace/backend
+    depends_on:
+      db:
+        condition: service_healthy
+      buildkit:
+        condition: service_started
+    environment:
+      PORT: 4000
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/brimble?schema=public
+      JWT_SECRET: evilmosquito
+      JWT_EXPIRES_IN: 1d
+      BCRYPT_SALT_ROUNDS: 12
+      NODE_ENV: development
+      BUILDKIT_HOST: docker-container://buildkit
+      DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - ./:/workspace
+      - backend_node_modules:/workspace/backend/node_modules
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "4000:4000"
+    command: >
+      sh -lc "
+        chmod u+x /workspace/setup.sh && /workspace/setup.sh &&
+        npm install &&
+        npm run prisma:generate &&
+        npm run prisma:migrate:deploy &&
+        npm run build &&
+        npm start
+      "
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  db_data:
+  backend_node_modules:
+  caddy_data:
+  caddy_config:
