@@ -1,12 +1,15 @@
 import multipart from '@fastify/multipart';
 import fastify from 'fastify';
+import cors from '@fastify/cors'
 
 import { env } from './infra/env.js';
 import { authRoutes } from './routes/auth.routes.js';
 import { deploymentRoutes } from './routes/depl.routes.js';
 
 const app = fastify({ logger: true });
-
+app.register(cors, {
+  
+})
 app.get('/health', async () => ({ status: 'ok' }));
 app.register(multipart, {
   limits: {
