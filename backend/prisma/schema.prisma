@@ -31,7 +31,7 @@ model Deployment {
   id            String           @id @default(cuid())
   creatorId     String
   creator       User             @relation(fields: [creatorId], references: [id])
-  name          String           // e.g., "gentle-ocean"
+  name          String         
   status        DeploymentStatus @default(PENDING)
   
   // Input Data
@@ -39,10 +39,10 @@ model Deployment {
   sourceUrl     String?          // The Git URL (optional)
   
   // Infrastructure Artifacts
-  imageTag      String?          // The resulting Railpack image name
-  containerId   String?          // The ID of the running Docker container
-  internalPort  Int?             // The port the app is listening on (e.g., 8080)
-  externalUrl   String?          // The Caddy-fronted URL (e.g., app.localhost)
+  imageTag      String?  
+  containerId   String?        
+  internalPort  Int?          
+  externalUrl   String?         
   
   createdAt     DateTime         @default(now())
   updatedAt     DateTime         @updatedAt
