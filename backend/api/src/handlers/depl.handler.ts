@@ -4,26 +4,36 @@ import { AppError } from '../errors/app.error.js';
 import { deploymentLogRelay } from '../utils/logRelayer.js';
 import { parseDeploymentMultipartInput } from '../infra/multipart/depl.multipart.js';
 import { DeploymentRepository } from '../repositories/depl.repository.js';
-import { AuthError, AuthService } from '../services/auth.service.js';
+import { UserRepository } from '../repositories/user.repository.js';
 import { DeploymentService } from '../services/depl.service.js';
 
-const authService = new AuthService();
 const deploymentRepository = new DeploymentRepository();
+const userRepository = new UserRepository();
 const deploymentService = new DeploymentService(deploymentRepository);
+const SYSTEM_DEPLOYMENT_USER_EMAIL = 'deployments@system.local';
+const SYSTEM_DEPLOYMENT_USER_PASSWORD_HASH = 'auth-disabled-placeholder';
 
-const getAuthenticatedUserId = (request: FastifyRequest) => {
-    const authHeader = request.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-        throw new AuthError('Missing bearer token.', 401);
+const getOrCreateSystemDeploymentUserId = async () => {
+    const existingUser = await userRepository.findByEmail(SYSTEM_DEPLOYMENT_USER_EMAIL);
+    if (existingUser) {
+        return existingUser.id;
     }
 
-    const token = authHeader.replace('Bearer ', '').trim();
-    if (!token) {
-        throw new AuthError('Missing bearer token.', 401);
-    }
+    try {
+        const createdUser = await userRepository.create(
+            SYSTEM_DEPLOYMENT_USER_EMAIL,
+            SYSTEM_DEPLOYMENT_USER_PASSWORD_HASH,
+        );
 
-    const { userId } = authService.verifyAccessToken(token);
-    return userId;
+        return createdUser.id;
+    } catch {
+        const userAfterConflict = await userRepository.findByEmail(SYSTEM_DEPLOYMENT_USER_EMAIL);
+        if (userAfterConflict) {
+            return userAfterConflict.id;
+        }
+
+        throw new AppError('Unable to resolve deployment creator.', 500);
+    }
 };
 
 export const createDeployment = async (
@@ -31,8 +41,7 @@ export const createDeployment = async (
     reply: FastifyReply,
 ) => {
     try {
-        const userId = getAuthenticatedUserId(request);
-        await authService.getMe(userId);
+        const userId = await getOrCreateSystemDeploymentUserId();
         const multipartInput = await parseDeploymentMultipartInput(request);
 
         const deployment = await deploymentService.createDeployment({
@@ -48,7 +57,7 @@ export const createDeployment = async (
             uploadedZip: multipartInput.sourceZipFilename ?? null,
         });
     } catch (error) {
-        if (error instanceof AuthError || error instanceof AppError) {
+        if (error instanceof AppError) {
             return reply.status(error.statusCode).send({ message: error.message });
         }
 
@@ -62,14 +71,13 @@ export const streamDeploymentLogs = async (
     reply: FastifyReply,
 ) => {
     try {
-        const userId = getAuthenticatedUserId(request);
         const deploymentId = request.params.deploymentId?.trim();
 
         if (!deploymentId) {
             throw new AppError('deploymentId is required.', 400);
         }
 
-        const deployment = await deploymentRepository.findDeploymentForCreator(deploymentId, userId);
+        const deployment = await deploymentRepository.findDeploymentById(deploymentId);
         if (!deployment) {
             throw new AppError('Deployment not found.', 404);
         }
@@ -149,7 +157,7 @@ export const streamDeploymentLogs = async (
         }
 
         // Standard error handling for pre-stream failures
-        if (error instanceof AuthError || error instanceof AppError) {
+        if (error instanceof AppError) {
             return reply.status(error.statusCode).send({ 
                 status: 'error',
                 message: error.message 

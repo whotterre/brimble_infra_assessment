@@ -17,6 +17,7 @@ export type DeploymentLogType = 'log' | 'status';
 export interface DeploymentRepositoryPort {
     createDeployment(input: CreateDeploymentPersistenceInput): Promise<DeploymentEntity>;
     findDeploymentForCreator(deploymentId: string, creatorId: string): Promise<DeploymentEntity | null>;
+    findDeploymentById(deploymentId: string): Promise<DeploymentEntity | null>;
     createDeploymentLog(input: {
         deploymentId: string;
         type: DeploymentLogType;
@@ -57,6 +58,14 @@ export class DeploymentRepository implements DeploymentRepositoryPort {
             where: {
                 id: deploymentId,
                 creatorId,
+            },
+        });
+    }
+
+    async findDeploymentById(deploymentId: string): Promise<DeploymentEntity | null> {
+        return prisma.deployment.findUnique({
+            where: {
+                id: deploymentId,
             },
         });
     }
